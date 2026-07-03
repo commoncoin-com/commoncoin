@@ -130,9 +130,9 @@ public:
         digishieldConsensus.nPowTargetTimespan = 60; // post-digishield: 1 minute
         digishieldConsensus.nCoinbaseMaturity = 240;
 
-        // Blocks 371337+ are AuxPoW
+        // Blocks 1+ are AuxPoW
         auxpowConsensus = digishieldConsensus;
-        auxpowConsensus.nHeightEffective = 371337;
+        auxpowConsensus.nHeightEffective = 1;
         auxpowConsensus.fAllowLegacyBlocks = false;
 
         // Assemble the binary search tree of consensus parameters
@@ -162,8 +162,8 @@ public:
 
         // Note that of those with the service bits flag, most only support a subset of possible options
         vSeeds.clear();
-        vSeeds.push_back(CDNSSeedData("commoncoin.org", "seed.commoncoin.org"));
         vSeeds.push_back(CDNSSeedData("140.245.227.221", "140.245.227.221"));
+        vSeeds.push_back(CDNSSeedData("144.24.158.93", "144.24.158.93"));
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,28);
         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,22);

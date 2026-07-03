@@ -28,18 +28,19 @@ def load_tfvars():
                 variables[k] = v
     return variables
 
-def get_tf_output():
-    print("Fetching Terraform output...", flush=True)
+def get_tf_outputs():
+    print("Fetching Terraform outputs...", flush=True)
     res = subprocess.run(["terraform", "output", "-json"], cwd=TF_DIR, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"Error running terraform output: {res.stderr}")
         sys.exit(1)
     try:
         outputs = json.loads(res.stdout)
-        node_ip = outputs["node_public_ip"]["value"]
-        return node_ip
+        node_1_ip = outputs["node_public_ip"]["value"]
+        node_2_ip = outputs["node_2_public_ip"]["value"]
+        return node_1_ip, node_2_ip
     except Exception as e:
-        print(f"Error parsing terraform output: {e}")
+        print(f"Error parsing terraform outputs: {e}")
         sys.exit(1)
 
 def create_blockchain_zip():
@@ -52,15 +53,13 @@ def create_blockchain_zip():
             
     with zipfile.ZipFile(ZIP_PATH, 'w', zipfile.ZIP_DEFLATED) as zipf:
         for root, dirs, files in os.walk(BLOCKCHAIN_DIR):
-            # Exclude unwanted directories
             if '.git' in dirs:
                 dirs.remove('.git')
             if 'depends' in dirs:
-                # We do want depends, but check for nested work or sources
-                pass
+                # We skip depends during deploy compile to keep the zip small
+                dirs.remove('depends')
             for file in files:
                 filepath = os.path.join(root, file)
-                # Ensure we write relative paths in the zip starting with 'blockchain/'
                 rel_path = os.path.relpath(filepath, os.path.dirname(BLOCKCHAIN_DIR))
                 zipf.write(filepath, rel_path)
     print("Archive created successfully.", flush=True)
@@ -69,17 +68,16 @@ def wait_for_ssh(ip):
     print(f"Waiting for SSH on {ip}:22 to become available...", flush=True)
     retries = 30
     for i in range(retries):
-        # Run a simple ssh ping command
         res = subprocess.run([
             "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=5",
             "-i", PRIVATE_KEY_PATH, f"ubuntu@{ip}", "echo SSH_READY"
         ], capture_output=True, text=True)
         if "SSH_READY" in res.stdout:
-            print("SSH is online!", flush=True)
+            print(f"SSH on {ip} is online!", flush=True)
             return True
         print(f"SSH not ready yet, retrying in 10 seconds... ({i+1}/{retries})", flush=True)
         time.sleep(10)
-    print("SSH connection timed out.")
+    print(f"SSH connection to {ip} timed out.")
     sys.exit(1)
 
 def upload_zip(ip):
@@ -99,15 +97,21 @@ def upload_zip(ip):
         "-i", PRIVATE_KEY_PATH, ZIP_PATH, f"ubuntu@{ip}:/home/ubuntu/src/blockchain.zip"
     ], stdin=subprocess.DEVNULL)
     if res.returncode != 0:
-        print("Error uploading zip file.")
+        print(f"Error uploading zip file to {ip}.")
         sys.exit(1)
-    print("Zip file uploaded successfully.", flush=True)
+    print(f"Zip file uploaded successfully to {ip}.", flush=True)
 
-def run_remote_commands(ip):
-    print("Executing compilation and node setup on the remote VM...", flush=True)
+def stop_daemons(ip):
+    print(f"Stopping active node daemons on {ip}...", flush=True)
+    subprocess.run([
+        "ssh", "-o", "StrictHostKeyChecking=no",
+        "-i", PRIVATE_KEY_PATH, f"ubuntu@{ip}", "sudo systemctl stop commoncoind ; killall -9 commoncoind || true"
+    ], stdin=subprocess.DEVNULL)
+
+def compile_and_setup_node(ip, peer_ip):
+    print(f"Executing compilation and node setup on remote VM {ip}...", flush=True)
     
-    # We will pass a bash script to compile and launch
-    remote_script = """
+    remote_script = f"""
 set -e
 echo "=== 1. Setting up Swap File ==="
 if [ ! -f /swapfile ]; then
@@ -136,21 +140,16 @@ cd /home/ubuntu/src
 unzip -q -o blockchain.zip
 rm -f blockchain.zip
 find /home/ubuntu/src/blockchain -name "Makefile.am" -o -name "Makefile.in" -o -name "configure.ac" -o -name "configure" -o -name "*.include" | xargs touch
-# find /home/ubuntu/src/blockchain -name "*.o" -delete
-# find /home/ubuntu/src/blockchain -name "*.a" -delete
-# find /home/ubuntu/src/blockchain -name "*.la" -delete
-# find /home/ubuntu/src/blockchain -name "*.lo" -delete
-echo "Unzipped codebase, touched files to resolve clock skew, and cleaned up pre-existing compile artifacts."
+echo "Unzipped codebase and touched files."
 
 echo "=== 4. Compiling CommonCoin ==="
 cd /home/ubuntu/src/blockchain
-# Convert line endings from CRLF to LF for scripts
-sed -i 's/\r$//' autogen.sh
-find . -name "*.sh" -exec sed -i 's/\r$//' {} +
-find . -name "configure.ac" -exec sed -i 's/\r$//' {} +
-find . -name "Makefile.am" -exec sed -i 's/\r$//' {} +
+sed -i 's/\\r$//' autogen.sh
+find . -name "*.sh" -exec sed -i 's/\\r$//' {{}} +
+find . -name "configure.ac" -exec sed -i 's/\\r$//' {{}} +
+find . -name "Makefile.am" -exec sed -i 's/\\r$//' {{}} +
 chmod +x autogen.sh
-find . -name "*.sh" -exec chmod +x {} +
+find . -name "*.sh" -exec chmod +x {{}} +
 ./autogen.sh
 ./configure LDFLAGS="-L/usr/local/bdb53/lib/" CPPFLAGS="-I/usr/local/bdb53/include/" --without-gui --enable-hardening --prefix=/usr/local
 make -C src commoncoind commoncoin-cli commoncoin-tx
@@ -159,16 +158,10 @@ sudo cp src/commoncoin-cli /usr/local/bin/
 sudo cp src/commoncoin-tx /usr/local/bin/
 echo "CommonCoin daemon compiled and installed successfully."
 
-echo "=== 5. Starting Node 1 (daemon) ==="
-sudo systemctl daemon-reload
-sudo systemctl enable commoncoind
-sudo systemctl restart commoncoind
-sleep 3
-sudo systemctl status commoncoind --no-pager
-
-echo "=== 6. Configuring and Starting Node 2 (peer) ==="
-mkdir -p /home/ubuntu/.commoncoin2
-cat << 'EOF' > /home/ubuntu/.commoncoin2/commoncoin.conf
+echo "=== 5. Writing commoncoin.conf ==="
+mkdir -p /home/ubuntu/.commoncoin
+cat << 'EOF' > /home/ubuntu/.commoncoin/commoncoin.conf
+# CommonCoin Configuration
 daemon=1
 server=1
 listen=1
@@ -176,47 +169,66 @@ txindex=1
 rpcuser=commoncoinrpc
 rpcpassword=rpc_secure_password_replace_me
 rpcallowip=127.0.0.1
-rpcport=33558
-port=33557
-addnode=127.0.0.1:33555
+rpcallowip=10.0.0.0/16
+rpcport=33556
+port=33555
+
+# Connection/Performance Settings
+maxconnections=125
+keypool=100
+
+# Log settings
+logips=1
+debug=1
+
+# Peering
+addnode={peer_ip}
 EOF
-chmod 600 /home/ubuntu/.commoncoin2/commoncoin.conf
-chown -R ubuntu:ubuntu /home/ubuntu/.commoncoin2
+chmod 600 /home/ubuntu/.commoncoin/commoncoin.conf
+chown -R ubuntu:ubuntu /home/ubuntu/.commoncoin
 
-if [ -f /home/ubuntu/.commoncoin2/commoncoind.pid ]; then
-    kill $(cat /home/ubuntu/.commoncoin2/commoncoind.pid) || true
-    sleep 2
-fi
-
-commoncoind -daemon -pid=/home/ubuntu/.commoncoin2/commoncoind.pid -conf=/home/ubuntu/.commoncoin2/commoncoin.conf -datadir=/home/ubuntu/.commoncoin2
-sleep 5
-echo "Node 2 started."
+echo "=== 6. Starting Node (daemon) ==="
+sudo systemctl daemon-reload
+sudo systemctl enable commoncoind
+sudo systemctl restart commoncoind
+sleep 3
+sudo systemctl status commoncoind --no-pager
 """
     
-    # Normalize CRLF to LF for Unix bash and encode as bytes to prevent Windows CRLF translation
     remote_script_bytes = remote_script.replace('\r\n', '\n').encode('utf-8')
-    
-    # Run the script over SSH
     res = subprocess.run([
         "ssh", "-o", "StrictHostKeyChecking=no",
         "-i", PRIVATE_KEY_PATH, f"ubuntu@{ip}", "bash"
     ], input=remote_script_bytes)
     
     if res.returncode != 0:
-        print("Error compiling or running nodes on VM.")
+        print(f"Error compiling or running node on VM {ip}.")
         sys.exit(1)
-    print("Compilation and node setup completed successfully!", flush=True)
+    print(f"Node setup completed successfully on {ip}!", flush=True)
 
 def main():
     tfvars = load_tfvars()
-    node_ip = get_tf_output()
-    print(f"Target Public IP: {node_ip}")
+    node_1_ip, node_2_ip = get_tf_outputs()
+    print(f"Target Public IP 1 (Seed): {node_1_ip}")
+    print(f"Target Public IP 2 (Bootstrap): {node_2_ip}")
     
-    wait_for_ssh(node_ip)
+    wait_for_ssh(node_1_ip)
+    wait_for_ssh(node_2_ip)
+    
+    stop_daemons(node_1_ip)
+    stop_daemons(node_2_ip)
+    
     create_blockchain_zip()
-    upload_zip(node_ip)
-    run_remote_commands(node_ip)
-    print("\n=== DEPLOYMENT COMPLETED ===")
+    
+    # Upload to both nodes
+    upload_zip(node_1_ip)
+    upload_zip(node_2_ip)
+    
+    # Compile and setup nodes (each connecting to the other)
+    compile_and_setup_node(node_1_ip, node_2_ip)
+    compile_and_setup_node(node_2_ip, node_1_ip)
+    
+    print("\n=== MULTI-NODE DEPLOYMENT COMPLETED ===")
 
 if __name__ == "__main__":
     main()

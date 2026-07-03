@@ -131,6 +131,20 @@ app.get('/explorer', (req, res) => {
     res.sendFile(path.join(__dirname, 'explorer.html'));
 });
 
+app.get('/api/peers', (req, res) => {
+    const peersPath = '/home/ubuntu/peers.json';
+    if (fs.existsSync(peersPath)) {
+        try {
+            const data = fs.readFileSync(peersPath, 'utf8');
+            return res.json(JSON.parse(data));
+        } catch (e) {
+            return res.status(500).json({ error: e.message });
+        }
+    }
+    res.json({ peers: [], count: 0 });
+});
+
+
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`Explorer running on http://0.0.0.0:${PORT}`);
 });
