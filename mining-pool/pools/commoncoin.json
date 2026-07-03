@@ -1,11 +1,12 @@
 {
   "enabled": true,
   "coin": "commoncoin.json",
+  "jobRebroadcastTimeout": 55,
   "redis": {
     "host": "127.0.0.1",
     "port": 6379
   },
-  "address": "CAddressForPoolFeesGoesHere",
+  "address": "CJprvcUBfhfcbDEVVSDmY5ttYie1EBdnzK",
   "daemons": [
     {
       "host": "127.0.0.1",
